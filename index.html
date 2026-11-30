@@ -228,7 +228,14 @@ const writeQ={};
 function lsLoad(){try{const r=localStorage.getItem(LS);if(r){const o=JSON.parse(r);DB.days=o.days||{};DB.sets=o.sets||{};}}catch(e){}}
 function lsSave(){try{localStorage.setItem(LS,JSON.stringify(DB));}catch(e){}}
 function dayKey(ts){const d=new Date(ts);return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");}
-function allItems(){const out=[];for(const k of Object.keys(DB.days))for(const it of DB.days[k])out.push(it);out.sort((a,b)=>a.ts-b.ts);return out;}
+function rawItems(){const out=[];for(const k of Object.keys(DB.days))for(const it of DB.days[k])out.push(it);out.sort((a,b)=>a.ts-b.ts);return out;}
+/* A timed-set module counts as taken only if at least one of its questions has an answer. */
+function takenKeys(raw){const t=new Set();for(const it of raw)if(it.set&&it.a)t.add(it.set+"|"+it.mod);return t;}
+/* Never-opened blank questions and questions of a module that wasn't taken stay out of the stats. */
+function notReached(it){return !!it.set&&!it.a&&!(it.ms>0);}
+function counted(it,tk){if(!it.set)return true;return tk.has(it.set+"|"+it.mod)&&!notReached(it);}
+function allItems(){const raw=rawItems();const tk=takenKeys(raw);return raw.filter(it=>counted(it,tk));}
+function takenMods(s,tk){return s.mods.map((m,i)=>({m,i})).filter(x=>tk.has(s.id+"|"+(x.i+1)));}
 
 async function dbWrite(path,dataFn){
   if(!db)return;
@@ -506,8 +513,11 @@ function viewSets(){
   h+='<h3 class="sec">Completed sets</h3>';
   if(!hist.length)h+='<div class="empty">No completed sets yet. Finished sets appear here.</div>';
   else{h+='<div class="tblw"><table class="st"><tr><th>Date</th><th>Type</th><th>Module 1</th><th>Module 2</th><th>Total</th><th>Time used</th></tr>';
-    for(const s of hist){const m1=s.mods[0],m2=s.mods[1];const tot=s.mods.reduce((a,m)=>a+m.correct,0),n=s.mods.reduce((a,m)=>a+m.qs.length,0);
-      h+='<tr class="click" data-set="'+s.id+'"><td>'+dateEN(dayKey(s.started))+' '+timeEN(s.started)+'</td><td>'+(s.kind==="s2"?"Full Section":"Single Module")+'</td><td>'+m1.correct+'/22</td><td>'+(m2?m2.correct+'/22 <span class="pill '+(m2.hr>=.55?"warn":"n")+'">'+(m2.hr>=.55?"harder route":"lower route")+'</span>':'–')+'</td><td>'+tot+'/'+n+' ('+pct(tot,n)+')</td><td>'+s.mods.map(m=>fmtClock(m.used)).join(" + ")+'</td></tr>';}
+    const tk=takenKeys(rawItems());
+    for(const s of hist){const tm=takenMods(s,tk);const has=i=>tm.some(x=>x.i===i);const m1=s.mods[0],m2=s.mods[1];const tot=tm.reduce((a,x)=>a+x.m.correct,0),n=tm.reduce((a,x)=>a+x.m.qs.length,0);
+      const c1=has(0)?m1.correct+'/22':'<span class="small">not taken</span>';
+      const c2=s.kind!=="s2"?'–':(m2&&has(1)?m2.correct+'/22 <span class="pill '+(m2.hr>=.55?"warn":"n")+'">'+(m2.hr>=.55?"harder route":"lower route")+'</span>':'<span class="small">not taken</span>');
+      h+='<tr class="click" data-set="'+s.id+'"><td>'+dateEN(dayKey(s.started))+' '+timeEN(s.started)+'</td><td>'+(s.kind==="s2"?"Full Section":"Single Module")+'</td><td>'+c1+'</td><td>'+c2+'</td><td>'+(n?tot+'/'+n+' ('+pct(tot,n)+')':'–')+'</td><td>'+(tm.length?tm.map(x=>fmtClock(x.m.used)).join(" + "):'–')+'</td></tr>';}
     h+='</table></div>';}
   h+='</div></div>';
   $("#app").innerHTML=h;
@@ -567,35 +577,43 @@ function finishModule(){
   accQTime();const m=curMod();m.end=Date.now();m.used=Math.min(m.dur,m.end-m.start);
   let c=0;for(const n of m.qs){if(grade(QN[n],(m.ans[n]||{}).a||""))c++;}
   m.correct=c;closeLayer();
-  if(SETRUN.kind==="s2"&&SETRUN.cur===0){SETRUN.between=true;saveRun();clearInterval(clockT);clockT=null;if(onSets())drawBetween();return;}
+  if(SETRUN.kind==="s2"&&SETRUN.cur===0){writeMods(SETRUN);SETRUN.between=true;saveRun();clearInterval(clockT);clockT=null;if(onSets())drawBetween();return;}
   finalizeSet();
+}
+/* Writes every finished module that isn't saved yet to the account, so Module 1 is in the database as soon as it ends. */
+function writeMods(run){
+  const ses=session();const dirty=new Set();run.wr=run.wr||[];
+  run.mods.forEach((m,mi)=>{if(m.end==null||run.wr.includes(mi))return;run.wr.push(mi);
+    m.qs.forEach((n,i)=>{const a=m.ans[n]||{a:"",g:false,ms:0};
+      const it={id:uid(),q:n,ts:m.start+i,ms:Math.round(a.ms||0),a:a.a||"",ok:grade(QN[n],a.a||""),g:!!a.g,m:run.kind,set:run.id,mod:mi+1,pos:i+1,ses:ses.id,tag:"",meth:""};
+      const d=dayKey(it.ts);(DB.days[d]||(DB.days[d]=[])).push(it);dirty.add(d);});});
+  for(const d of dirty)saveDay(d);
+  DB.sets[run.id]={id:run.id,kind:run.kind,started:run.mods[0].start,mods:run.mods.filter(m=>m.end!=null).map(m=>({qs:m.qs,hr:m.hr,correct:m.correct,used:m.used,start:m.start}))};saveSet(run.id);
 }
 function drawBetween(){
   const hr=hrFromScore(SETRUN.mods[0].correct);
-  $("#app").innerHTML=appbar()+'<div class="review gut"><h1>Module 1 complete</h1><p class="lead" style="margin:0">On test day Module 2 starts right away; there is no break between the two math modules.</p><div class="box"><p style="margin:0">Module 2: 22 questions, 35 minutes. Its difficulty is set by your Module 1 performance.</p><div><button type="button" class="bb" id="m2Btn">Start Module 2</button></div></div></div>';
+  $("#app").innerHTML=appbar()+'<div class="review gut"><h1>Module 1 complete</h1><p class="lead" style="margin:0">On test day Module 2 starts right away; there is no break between the two math modules.</p><div class="box"><p style="margin:0">Module 2: 22 questions, 35 minutes. Its difficulty is set by your Module 1 performance.</p><div style="display:flex;gap:10px;flex-wrap:wrap"><button type="button" class="bb" id="m2Btn">Start Module 2</button><button type="button" class="bb ghost" id="m1EndBtn">End Test and See Module 1 Results</button></div><p class="small" style="margin:0">Module 1 is already saved to your account. Ending here closes this set without Module 2.</p></div></div>';
+  $("#m1EndBtn").addEventListener("click",()=>{const id=SETRUN.id;writeMods(SETRUN);SETRUN={result:true,view:id};saveRun();drawResult();});
   $("#m2Btn").addEventListener("click",()=>{const ex=new Set(SETRUN.excl);SETRUN.mods.push({qs:buildModule(hr,ex),hr,start:Date.now(),dur:35*60000,ans:{},end:null});SETRUN.cur=1;SETRUN.idx=0;SETRUN.qStart=Date.now();SETRUN.between=false;SETRUN.hidden=false;saveRun();viewSets();});
 }
 function finalizeSet(){
-  const run=SETRUN;const ses=session();
-  const meta={id:run.id,kind:run.kind,started:run.mods[0].start,mods:run.mods.map(m=>({qs:m.qs,hr:m.hr,correct:m.correct,used:m.used,start:m.start}))};
-  const dirty=new Set();
-  run.mods.forEach((m,mi)=>m.qs.forEach((n,i)=>{const a=m.ans[n]||{a:"",g:false,ms:0};
-    const it={id:uid(),q:n,ts:m.start+i,ms:Math.round(a.ms||0),a:a.a||"",ok:grade(QN[n],a.a||""),g:!!a.g,m:run.kind,set:run.id,mod:mi+1,pos:i+1,ses:ses.id,tag:"",meth:""};
-    const d=dayKey(it.ts);(DB.days[d]||(DB.days[d]=[])).push(it);dirty.add(d);}));
-  for(const d of dirty)saveDay(d);
-  DB.sets[run.id]=meta;saveSet(run.id);
+  const run=SETRUN;writeMods(run);
   SETRUN={result:true,view:run.id};saveRun();clearInterval(clockT);clockT=null;if(onSets())drawResult();
 }
 function drawResult(){
   const s=DB.sets[SETRUN.view];
   if(!s){SETRUN=null;saveRun();viewSets();return;}
-  const items=allItems().filter(i=>i.set===s.id);
-  const tot=s.mods.reduce((a,m)=>a+m.correct,0),n=s.mods.reduce((a,m)=>a+m.qs.length,0);
-  let h=appbar()+'<div class="page"><div class="wrapc gut"><h1>'+(s.kind==="s2"?"Full Math Section":"Single Module")+': '+tot+' of '+n+' correct</h1><p class="lead">'+dateEN(dayKey(s.started))+' · '+s.mods.map((m,i)=>(s.mods.length>1?"Module "+(i+1)+": ":"")+m.correct+"/22 in "+fmtClock(m.used)+(i===1?" ("+(m.hr>=.55?"harder route":"lower route")+", "+Math.round(m.hr*100)+"% Hard)":"")).join(" · ")+'</p>';
+  const own=rawItems().filter(i=>i.set===s.id);const tk=takenKeys(own);const tm=takenMods(s,tk);const two=s.kind==="s2";
+  const items=own.filter(i=>tk.has(s.id+"|"+i.mod));
+  const tot=tm.reduce((a,x)=>a+x.m.correct,0),n=tm.reduce((a,x)=>a+x.m.qs.length,0);
+  const parts=tm.map(({m,i})=>(two?"Module "+(i+1)+": ":"")+m.correct+"/22 in "+fmtClock(m.used)+(i===1?" ("+(m.hr>=.55?"harder route":"lower route")+", "+Math.round(m.hr*100)+"% Hard)":""));
+  if(two&&!tm.some(x=>x.i===1))parts.push("Module 2: not taken");
+  const nr=items.filter(notReached).length;
+  let h=appbar()+'<div class="page"><div class="wrapc gut"><h1>'+(two?"Full Math Section":"Single Module")+': '+tot+' of '+n+' correct</h1><p class="lead">'+dateEN(dayKey(s.started))+' · '+parts.join(" · ")+'</p>'+(nr?'<p class="small" style="margin-top:0">'+nr+' question'+(nr>1?"s were":" was")+' not reached before time ran out. They count as incorrect in this score, but stay out of your Statistics and stay unseen in Practice.</p>':'');
   const byDom={};for(const it of items){const q=QN[it.q];const o=byDom[q.dom]||(byDom[q.dom]={n:0,ok:0});o.n++;if(it.ok)o.ok++;}
   h+='<div class="tiles">'+DOMS.filter(d=>byDom[d]).map(d=>'<div class="tile"><div class="k">'+DOMS_SHORT[d]+'</div><div class="v">'+byDom[d].ok+'/'+byDom[d].n+'</div></div>').join("")+'</div>';
   h+='<h3 class="sec">Questions</h3><div class="tblw"><table class="st"><tr><th>Question</th><th>Difficulty</th><th>Your answer</th><th>Correct</th><th>Time</th><th></th></tr>';
-  for(const it of items){const q=QN[it.q];h+='<tr class="click" data-it="'+it.id+'"><td>'+(s.mods.length>1?"M"+it.mod+" · ":"")+it.pos+'. '+esc(q.sk)+'</td><td>'+q.d+'</td><td>'+(it.a?esc(it.a):"blank")+(it.g?" (guess)":"")+'</td><td>'+answerDisplay(q)+'</td><td>'+fmtS(it.ms)+'</td><td><span class="pill '+(it.ok?"ok":"bad")+'">'+(it.ok?"correct":"incorrect")+'</span></td></tr>';}
+  for(const it of items){const q=QN[it.q];h+='<tr class="click" data-it="'+it.id+'"><td>'+(two?"M"+it.mod+" · ":"")+it.pos+'. '+esc(q.sk)+'</td><td>'+q.d+'</td><td>'+(it.a?esc(it.a):(notReached(it)?"not reached":"blank"))+(it.g?" (guess)":"")+'</td><td>'+answerDisplay(q)+'</td><td>'+fmtS(it.ms)+'</td><td><span class="pill '+(it.ok?"ok":"bad")+'">'+(it.ok?"correct":"incorrect")+'</span></td></tr>';}
   h+='</table></div><p style="margin-top:16px"><button type="button" class="bb" id="backSets">Back to Timed Sets</button></p></div></div>';
   $("#app").innerHTML=h;renderMath($("#app"));
   $("#app").querySelectorAll("tr[data-it]").forEach(r=>r.addEventListener("click",()=>openItem(items.find(i=>i.id===r.dataset.it))));
@@ -717,8 +735,9 @@ function viewProg(){
   for(const sk of sks){const g=its.filter(i=>QN[i.q].sk===sk);if(!g.length)continue;const half=Math.floor(g.length/2);const f=agg(g.slice(0,half)),l=agg(g.slice(half));
     h+='<tr><td>'+esc(sk)+'</td>'+lastDays.map(d=>{const x=g.filter(i=>dayKey(i.ts)===d);if(!x.length)return'<td class="c"><span class="small">–</span></td>';const p=x.filter(i=>i.ok).length/x.length;return'<td class="c"><span class="pill '+(p>=.8?"ok":p>=.6?"warn":"bad")+'" title="'+x.length+' questions">'+Math.round(p*100)+'</span></td>';}).join("")+'<td>'+(g.length>=6?pct(f.ok,f.n)+' → '+pct(l.ok,l.n):'<span class="small">not enough data</span>')+'</td></tr>';}
   h+='</table></div>';
-  const sets=Object.values(DB.sets).sort((a,b)=>a.started-b.started);
-  if(sets.length)h+='<h3 class="sec">Timed sets</h3><div class="chart">'+lineSVG(sets.map(s=>dayKey(s.started)),[{name:"Set accuracy",color:"var(--c1)",vals:sets.map(s=>s.mods.reduce((a,m)=>a+m.correct,0)/s.mods.reduce((a,m)=>a+m.qs.length,0))}],{max:1,fmt:v=>Math.round(v*100)+"%"})+'</div>';
+  const tk=takenKeys(rawItems());
+  const sets=Object.values(DB.sets).sort((a,b)=>a.started-b.started).map(s=>({s,tm:takenMods(s,tk)})).filter(x=>x.tm.length);
+  if(sets.length)h+='<h3 class="sec">Timed sets</h3><div class="chart">'+lineSVG(sets.map(x=>dayKey(x.s.started)),[{name:"Set accuracy",color:"var(--c1)",vals:sets.map(x=>x.tm.reduce((a,y)=>a+y.m.correct,0)/x.tm.reduce((a,y)=>a+y.m.qs.length,0))}],{max:1,fmt:v=>Math.round(v*100)+"%"})+'</div>';
   $("#app").innerHTML=pageWrap(h);
 }
 
